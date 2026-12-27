@@ -1,0 +1,18 @@
+[theme]
+base = "light"
+primaryColor = "#176C63"
+backgroundColor = "#FCFDFC"
+secondaryBackgroundColor = "#EFF5F2"
+textColor = "#172D2A"
+font = "sans-serif"
+borderColor = "#D6E5DF"
+baseRadius = "0.65rem"
+
+[server]
+enableStaticServing = true
+
+[client]
+disableDataExport = true
+
+[browser]
+gatherUsageStats = false
