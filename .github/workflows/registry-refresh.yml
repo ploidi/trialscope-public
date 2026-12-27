@@ -1,0 +1,82 @@
+name: Refresh registry snapshots
+
+on:
+  schedule:
+    - cron: '23 15 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trialscope-registry-data
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event.repository.private == true && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      COHORT_QUERY: Type 2 diabetes
+      COHORT_LIMIT: '200'
+      DATA_BRANCH: registry-data
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Open the data branch
+        run: |
+          data_dir="$RUNNER_TEMP/trialscope-data"
+          reference="refs/heads/$DATA_BRANCH"
+          existing=$(git ls-remote origin "$reference")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags origin "$reference"
+            git worktree add --detach "$data_dir" FETCH_HEAD
+            test -s "$data_dir/registry.sqlite"
+          else
+            git worktree add --orphan -b "$DATA_BRANCH" "$data_dir"
+          fi
+          echo "TRIALSCOPE_DATA_DIR=$data_dir" >> "$GITHUB_ENV"
+      - name: Refresh and verify the SQLite snapshot
+        run: |
+          python -m trialscope --db "$TRIALSCOPE_DATA_DIR/registry.sqlite" refresh \
+            --condition "$COHORT_QUERY" --limit "$COHORT_LIMIT"
+          python -m trialscope --db "$TRIALSCOPE_DATA_DIR/registry.sqlite" history > history.json
+          python - <<'PY'
+          import json
+          import os
+          import sqlite3
+          from pathlib import Path
+
+          db_path = Path(os.environ["TRIALSCOPE_DATA_DIR"]) / "registry.sqlite"
+          with sqlite3.connect(db_path) as db:
+              assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+              assert not db.execute("PRAGMA foreign_key_check").fetchall()
+          captures = json.loads(Path("history.json").read_text())
+          assert captures and captures[0]["source"] == "ClinicalTrials.gov"
+          assert captures[0]["query"] == os.environ["COHORT_QUERY"]
+          capture = captures[0]
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              summary.write("## ClinicalTrials.gov capture\n\n")
+              summary.write(f"- Condition query: {capture['query']}\n")
+              summary.write(f"- Registry processed: {capture['source_timestamp']}\n")
+              summary.write(f"- Last capture: #{capture['id']} ({capture['total']} unique studies)\n")
+              summary.write(f"- Truncated: {capture['truncated']}\n")
+              summary.write(f"- Captures retained: {len(captures)}\n")
+          PY
+      - name: Publish history to the private data branch
+        run: |
+          git -C "$TRIALSCOPE_DATA_DIR" add -f -- registry.sqlite
+          if git -C "$TRIALSCOPE_DATA_DIR" diff --cached --quiet; then
+            echo "Registry snapshot is unchanged"
+            exit 0
+          fi
+          git -C "$TRIALSCOPE_DATA_DIR" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Capture ClinicalTrials.gov registry history"
+          capture_commit=$(git -C "$TRIALSCOPE_DATA_DIR" rev-parse HEAD)
+          git push origin "$capture_commit:refs/heads/$DATA_BRANCH"
